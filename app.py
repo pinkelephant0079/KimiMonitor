@@ -328,6 +328,14 @@ class KimiAPIClient:
         self._silent_mode = False
         # Work 额度错误状态（与 Code 独立容错）
         self._work_error = None
+        self._work_rejected_token: Optional[str] = None
+        # Work 短期网页令牌续期与成功数据缓存
+        self._last_work: Optional[UsageInfo] = None
+        self._last_code_month: Optional[UsageInfo] = None
+        self._last_work_success_time = 0.0
+        self._work_cache_max_age = 1800
+        self._work_renew_threshold = 120
+        self._work_renew_timeout = 15
         # Work 唤起熔断：限制自动唤起 Kimi Desktop 的频率
         self._work_relaunch_count = 0
         self._work_max_relaunch = 3
@@ -673,17 +681,15 @@ class KimiAPIClient:
                 pass
 
     def _relaunch_kimi_desktop(self) -> bool:
-        """唤起 Kimi Desktop，让它自行续期 kimi-auth。成功返回 True。"""
+        """后台唤起 Kimi Desktop 续期；成功投递唤起请求返回 True。"""
         now = time.time()
-        # 冷却检查
         if now - self._work_last_relaunch_time < self._work_relaunch_cooldown:
             return False
-        # 熔断检查
         if self._work_relaunch_count >= self._work_max_relaunch:
             return False
         try:
-            print("[Work] 唤起 Kimi Desktop 续期...")
-            subprocess.run(["open", "-a", "Kimi"], timeout=10, check=False)
+            print("[Work] 后台唤起 Kimi Desktop 续期...")
+            subprocess.run(["open", "-g", "-a", "Kimi"], timeout=10, check=False)
             self._work_last_relaunch_time = now
             self._work_relaunch_count += 1
             return True
@@ -691,8 +697,20 @@ class KimiAPIClient:
             print(f"[Work] 唤起失败: {e}")
             return False
 
-    def fetch_work(self) -> tuple[Optional[UsageInfo], Optional[UsageInfo]]:
-        """读取月度共享额度；加油包钱包与月度额度是两套不同口径。"""
+    def _renew_work_token(self, previous_token: Optional[str] = None) -> Optional[str]:
+        """唤起桌面端并等待新短期令牌落盘；401 重试时排除旧令牌。"""
+        self._relaunch_kimi_desktop()
+        deadline = time.monotonic() + self._work_renew_timeout
+        while True:
+            token = self._read_work_token()
+            if token and token != previous_token:
+                return token
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(2)
+
+    def _fetch_work_once(self) -> tuple[Optional[UsageInfo], Optional[UsageInfo]]:
+        """执行一次月度额度请求，不做续期重试或缓存降级。"""
         cli_error = None
         token = self._read_token()
         if token:
@@ -730,6 +748,14 @@ class KimiAPIClient:
         if not web_token:
             self._work_error = cli_error or "凭证缺失"
             return None, None
+
+        claims = self._jwt_claims(web_token)
+        try:
+            if claims and float(claims.get("exp", 0)) - time.time() <= self._work_renew_threshold:
+                self._relaunch_kimi_desktop()
+        except (TypeError, ValueError):
+            pass
+
         try:
             resp = requests.post(
                 WORK_API_URL,
@@ -748,6 +774,7 @@ class KimiAPIClient:
                 timeout=(3, 10),
             )
             if resp.status_code in (401, 403):
+                self._work_rejected_token = web_token
                 self._work_error = "授权失效"
                 return None, None
             if resp.status_code != 200:
@@ -777,6 +804,62 @@ class KimiAPIClient:
         except Exception as e:
             self._work_error = str(e)
         return None, None
+
+    def _remember_work_result(
+        self, work: Optional[UsageInfo], code_month: Optional[UsageInfo]
+    ) -> tuple[Optional[UsageInfo], Optional[UsageInfo]]:
+        with self._lock:
+            self._last_work = work
+            self._last_code_month = code_month
+            self._last_work_success_time = time.time()
+        self._work_relaunch_count = 0
+        self._work_error = None
+        return work, code_month
+
+    def _cached_work_result(
+        self, fallback: tuple[Optional[UsageInfo], Optional[UsageInfo]]
+    ) -> tuple[Optional[UsageInfo], Optional[UsageInfo]]:
+        """短暂故障时返回最近 30 分钟内的成功数据，并明确标注。"""
+        with self._lock:
+            if (
+                not self._last_work
+                or time.time() - self._last_work_success_time > self._work_cache_max_age
+            ):
+                return fallback
+            cached_work = self._last_work
+            cached_code_month = self._last_code_month
+
+        def mark_cached(info: Optional[UsageInfo]) -> Optional[UsageInfo]:
+            if not info:
+                return None
+            return UsageInfo(
+                label=info.label, used=info.used, limit=info.limit, percent=info.percent,
+                reset_text=f"{info.reset_text} · 上次数据", reset_epoch=info.reset_epoch,
+            )
+
+        self._work_error = None
+        return mark_cached(cached_work), mark_cached(cached_code_month)
+
+    def fetch_work(self) -> tuple[Optional[UsageInfo], Optional[UsageInfo]]:
+        """读取月度额度；凭证失效时续期重试一次，短暂故障使用近期缓存。"""
+        work, code_month = self._fetch_work_once()
+        if work or code_month:
+            return self._remember_work_result(work, code_month)
+
+        if self._read_work_token() is None or self._work_error == "授权失效":
+            renewed_token = (
+                self._renew_work_token(previous_token=self._work_rejected_token)
+                if self._work_error == "授权失效"
+                else self._renew_work_token()
+            )
+            if renewed_token:
+                work, code_month = self._fetch_work_once()
+                if work or code_month:
+                    return self._remember_work_result(work, code_month)
+
+        if self._work_error == "无订阅额度":
+            return work, code_month
+        return self._cached_work_result((work, code_month))
 
     def get_last_error(self) -> Optional[str]:
         return self._last_error

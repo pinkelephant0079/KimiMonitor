@@ -128,6 +128,104 @@ class WorkUsageTests(unittest.TestCase):
             work, _ = client.fetch_work()
         self.assertEqual(work.percent, 25.0)
 
+    def test_near_expiry_web_token_relaunches_desktop_in_background(self) -> None:
+        client = app.KimiAPIClient()
+        client._work_relaunch_count = 2
+        now = time.time()
+        token = make_jwt(now - 840, now + 60)
+        response = FakeResponse(200, {
+            "subscriptionBalance": {"amountUsedRatio": 0.25, "expireTime": "2026-12-01T00:00:00Z"},
+        })
+        with patch.object(app.KimiAPIClient, "_read_work_token", return_value=token), patch.object(
+            app.requests, "post", return_value=response
+        ), patch.object(client, "_relaunch_kimi_desktop", return_value=True) as relaunch:
+            work, _ = client.fetch_work()
+        self.assertEqual(work.percent, 25.0)
+        relaunch.assert_called_once_with()
+        self.assertEqual(client._work_relaunch_count, 0)
+
+    def test_missing_web_token_is_renewed_and_request_retried(self) -> None:
+        client = app.KimiAPIClient()
+        response = FakeResponse(200, {
+            "subscriptionBalance": {"amountUsedRatio": 0.35, "expireTime": "2026-12-01T00:00:00Z"},
+        })
+        with patch.object(
+            app.KimiAPIClient, "_read_work_token", side_effect=[None, None, "renewed-token"]
+        ), patch.object(client, "_renew_work_token", return_value="renewed-token") as renew, patch.object(
+            app.requests, "post", return_value=response
+        ) as post:
+            work, _ = client.fetch_work()
+        self.assertEqual(work.percent, 35.0)
+        renew.assert_called_once_with()
+        post.assert_called_once()
+        self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Bearer renewed-token")
+
+    def test_unauthorized_web_token_is_renewed_and_request_retried(self) -> None:
+        client = app.KimiAPIClient()
+        unauthorized = FakeResponse(401, {})
+        success = FakeResponse(200, {
+            "subscriptionBalance": {"amountUsedRatio": 0.45, "expireTime": "2026-12-01T00:00:00Z"},
+        })
+        with patch.object(app.KimiAPIClient, "_read_work_token", return_value="web-token"), patch.object(
+            client, "_renew_work_token", return_value="new-token"
+        ) as renew, patch.object(app.requests, "post", side_effect=[unauthorized, success]) as post:
+            work, _ = client.fetch_work()
+        self.assertEqual(work.percent, 45.0)
+        renew.assert_called_once_with(previous_token="web-token")
+        self.assertEqual(post.call_count, 2)
+
+    def test_failed_renewal_returns_recent_success_with_stale_label(self) -> None:
+        client = app.KimiAPIClient()
+        client._last_work = app.UsageInfo(
+            label="Work 月度额度", used=66, limit=100, percent=66.0,
+            reset_text="20天后", reset_epoch=None,
+        )
+        client._last_work_success_time = time.time()
+
+        def fail_once():
+            client._work_error = "凭证缺失"
+            return None, None
+
+        with patch.object(client, "_fetch_work_once", side_effect=fail_once), patch.object(
+            client, "_read_work_token", return_value=None
+        ), patch.object(client, "_renew_work_token", return_value=None):
+            work, _ = client.fetch_work()
+        self.assertEqual(work.percent, 66.0)
+        self.assertIn("上次数据", work.reset_text)
+        self.assertIsNone(client._work_error)
+
+    def test_failed_renewal_does_not_use_expired_cache(self) -> None:
+        client = app.KimiAPIClient()
+        client._last_work = app.UsageInfo(
+            label="Work 月度额度", used=66, limit=100, percent=66.0,
+            reset_text="20天后", reset_epoch=None,
+        )
+        client._last_work_success_time = time.time() - client._work_cache_max_age - 1
+
+        def fail_once():
+            client._work_error = "凭证缺失"
+            return None, None
+
+        with patch.object(client, "_fetch_work_once", side_effect=fail_once), patch.object(
+            client, "_read_work_token", return_value=None
+        ), patch.object(client, "_renew_work_token", return_value=None):
+            work, _ = client.fetch_work()
+        self.assertIsNone(work)
+        self.assertEqual(client._work_error, "凭证缺失")
+
+    def test_renewal_waits_for_new_token(self) -> None:
+        client = app.KimiAPIClient()
+        with patch.object(client, "_relaunch_kimi_desktop", return_value=True), patch.object(
+            client, "_read_work_token", side_effect=["old-token", "new-token"]
+        ), patch.object(app.time, "sleep", return_value=None):
+            self.assertEqual(client._renew_work_token(previous_token="old-token"), "new-token")
+
+    def test_relaunch_uses_background_open(self) -> None:
+        client = app.KimiAPIClient()
+        with patch.object(app.subprocess, "run") as run:
+            self.assertTrue(client._relaunch_kimi_desktop())
+        run.assert_called_once_with(["open", "-g", "-a", "Kimi"], timeout=10, check=False)
+
     def test_leveldb_reader_ignores_refresh_and_expired_tokens(self) -> None:
         now = time.time()
         access = make_jwt(now - 10, now + 890)

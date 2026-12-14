@@ -1,7 +1,7 @@
 """KimiMonitor 版本信息"""
 
-VERSION = "1.3.5"
-VERSION_NAME = "令牌续期恢复"
+VERSION = "1.3.6"
+VERSION_NAME = "电源感知续期"
 GITHUB_REPO = "pinkelephant0079/KimiMonitor"
 GITHUB_RELEASES_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_URL = f"https://github.com/{GITHUB_REPO}/releases"

@@ -23,7 +23,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, Optional, TextIO
+from typing import Callable, Iterator, Optional, TextIO
 
 import requests
 import rumps
@@ -319,6 +319,8 @@ class KimiAPIClient:
         self._last_data: Optional[KimiUsageData] = None
         self._last_success_time = 0
         self._lock = threading.Lock()
+        # 由主应用注入电源状态；熄屏、睡眠时禁止 Work 续期与令牌轮询
+        self.work_activity_check: Callable[[], bool] = lambda: True
         # Token 刷新熔断
         self._token_refresh_failures = 0
         self._max_refresh_failures = 3
@@ -681,7 +683,9 @@ class KimiAPIClient:
                 pass
 
     def _relaunch_kimi_desktop(self) -> bool:
-        """后台唤起 Kimi Desktop 续期；成功投递唤起请求返回 True。"""
+        """仅在工作状态时后台唤起 Kimi Desktop 续期。"""
+        if not self.work_activity_check():
+            return False
         now = time.time()
         if now - self._work_last_relaunch_time < self._work_relaunch_cooldown:
             return False
@@ -698,16 +702,19 @@ class KimiAPIClient:
             return False
 
     def _renew_work_token(self, previous_token: Optional[str] = None) -> Optional[str]:
-        """唤起桌面端并等待新短期令牌落盘；401 重试时排除旧令牌。"""
+        """仅在工作状态续期；熄屏或睡眠后立即停止轮询并等待下次唤醒。"""
+        if not self.work_activity_check():
+            return None
         self._relaunch_kimi_desktop()
         deadline = time.monotonic() + self._work_renew_timeout
-        while True:
+        while self.work_activity_check():
             token = self._read_work_token()
             if token and token != previous_token:
                 return token
             if time.monotonic() >= deadline:
                 return None
             time.sleep(2)
+        return None
 
     def _fetch_work_once(self) -> tuple[Optional[UsageInfo], Optional[UsageInfo]]:
         """执行一次月度额度请求，不做续期重试或缓存降级。"""
@@ -842,11 +849,16 @@ class KimiAPIClient:
 
     def fetch_work(self) -> tuple[Optional[UsageInfo], Optional[UsageInfo]]:
         """读取月度额度；凭证失效时续期重试一次，短暂故障使用近期缓存。"""
+        if not self.work_activity_check():
+            return self._cached_work_result((None, None))
+
         work, code_month = self._fetch_work_once()
         if work or code_month:
             return self._remember_work_result(work, code_month)
 
-        if self._read_work_token() is None or self._work_error == "授权失效":
+        if self.work_activity_check() and (
+            self._read_work_token() is None or self._work_error == "授权失效"
+        ):
             renewed_token = (
                 self._renew_work_token(previous_token=self._work_rejected_token)
                 if self._work_error == "授权失效"
@@ -903,6 +915,7 @@ class KimiMonitorApp(rumps.App):
         self._screen_locked_by_notification = False
         self._last_signal_mtime = 0
         self._app_start_time = time.time()
+        self.api.work_activity_check = self._is_active_work_state
         
         self._build_menu()
         
@@ -966,11 +979,20 @@ class KimiMonitorApp(rumps.App):
         @rumps.events.on_wake
         def on_wake():
             self._sleeping = False
-            print("[System] 系统唤醒，立即刷新")
+            print("[System] 系统唤醒，等待屏幕恢复后刷新")
             self._trigger_refresh()
         
         # 注册 macOS 屏幕锁定/解锁分布式通知
         self._register_screen_lock_notifications()
+
+    def _is_active_work_state(self) -> bool:
+        """只有系统运行且屏幕实际恢复时，才允许请求和续期。"""
+        return (
+            self._running
+            and not self._sleeping
+            and self._screen_active
+            and not ScreenMonitor.is_display_asleep()
+        )
 
     def _trigger_refresh(self):
         """向队列放入刷新请求"""
@@ -985,6 +1007,8 @@ class KimiMonitorApp(rumps.App):
             try:
                 msg = self._result_queue.get(timeout=1)
                 if msg == "refresh":
+                    if not self._is_active_work_state():
+                        continue
                     data = self.api.fetch()
                     work, code_month = self.api.fetch_work()
                     if data is None and (work or code_month):

@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import app
@@ -264,6 +265,69 @@ class WorkUsageTests(unittest.TestCase):
     def test_snappy_reader_handles_back_references(self) -> None:
         compressed = b"\x09\x08abc\x16\x03\x00"
         self.assertEqual(app._decompress_snappy(compressed), b"abcabcabc")
+
+
+class PowerAwareWorkTests(unittest.TestCase):
+    def test_inactive_fetch_uses_cache_without_touching_credentials(self) -> None:
+        client = app.KimiAPIClient()
+        client.work_activity_check = lambda: False
+        client._last_work = app.UsageInfo(
+            label="Work 月度额度", used=66, limit=100, percent=66.0,
+            reset_text="20天后", reset_epoch=None,
+        )
+        client._last_work_success_time = time.time()
+        with patch.object(
+            client, "_fetch_work_once", side_effect=AssertionError("非工作状态不应请求额度")
+        ), patch.object(
+            client, "_read_work_token", side_effect=AssertionError("非工作状态不应读取网页令牌")
+        ):
+            work, _ = client.fetch_work()
+        self.assertEqual(work.percent, 66.0)
+        self.assertIn("上次数据", work.reset_text)
+
+    def test_inactive_renewal_neither_relaunches_nor_polls_token(self) -> None:
+        client = app.KimiAPIClient()
+        client.work_activity_check = lambda: False
+        with patch.object(client, "_relaunch_kimi_desktop") as relaunch, patch.object(
+            client, "_read_work_token"
+        ) as read_token:
+            self.assertIsNone(client._renew_work_token())
+        relaunch.assert_not_called()
+        read_token.assert_not_called()
+
+    def test_renewal_stops_polling_when_display_turns_off(self) -> None:
+        client = app.KimiAPIClient()
+        client.work_activity_check = unittest.mock.Mock(side_effect=[True, True, False])
+        with patch.object(client, "_relaunch_kimi_desktop", return_value=True), patch.object(
+            client, "_read_work_token", return_value=None
+        ) as read_token, patch.object(app.time, "sleep", return_value=None):
+            self.assertIsNone(client._renew_work_token())
+        read_token.assert_called_once_with()
+
+    def test_inactive_relaunch_does_not_open_desktop(self) -> None:
+        client = app.KimiAPIClient()
+        client.work_activity_check = lambda: False
+        with patch.object(app.subprocess, "run") as run:
+            self.assertFalse(client._relaunch_kimi_desktop())
+        run.assert_not_called()
+
+    def test_active_state_requires_running_system_and_visible_unlocked_screen(self) -> None:
+        cases = [
+            (True, False, True, False, True),
+            (False, False, True, False, False),
+            (True, True, True, False, False),
+            (True, False, False, False, False),
+            (True, False, True, True, False),
+        ]
+        for running, sleeping, screen_active, display_asleep, expected in cases:
+            with self.subTest(
+                running=running, sleeping=sleeping,
+                screen_active=screen_active, display_asleep=display_asleep,
+            ), patch.object(app.ScreenMonitor, "is_display_asleep", return_value=display_asleep):
+                state = SimpleNamespace(
+                    _running=running, _sleeping=sleeping, _screen_active=screen_active,
+                )
+                self.assertIs(app.KimiMonitorApp._is_active_work_state(state), expected)
 
 
 class SingleInstanceTests(unittest.TestCase):

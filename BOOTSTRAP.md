@@ -24,7 +24,7 @@ macOS 菜单栏应用，实时监控 Kimi 额度，不用开网页就能看用�
 | 用途 | 文件 | 类型 |
 |------|------|------|
 | Code API | `~/.kimi/credentials/kimi-code.json` | OAuth，App 会自动刷新（熔断 3 次） |
-| Work API（优先） | `~/Library/Application Support/kimi-desktop/Local Storage/leveldb` | 支持未压缩 `.log` 与 Snappy 压缩 `.ldb`；短期 JWT 临期时后台唤起桌面端续期，失效后等待重试，短暂故障使用 30 分钟内缓存 |
+| Work API（优先） | `~/Library/Application Support/kimi-desktop/Local Storage/leveldb` | 支持未压缩 `.log` 与 Snappy 压缩 `.ldb`；短期 JWT 临期时后台唤起桌面端续期，失效后等待重试，短暂故障使用 30 分钟内缓存；熄屏、锁定或睡眠时禁止请求、唤起和令牌轮询，屏幕恢复后继续 |
 | Work API（兜底） | `~/Library/Application Support/kimi-desktop/Cookies` → `kimi-auth` | 旧版桌面端明文 JWT；已过期则忽略 |
 | ⚠️ 陷阱 | `agent-gw.kimi.com/coding/v1/usages` + `daimon-share/daimon/kimi-code-key.json` | 返回的 `totalQuota` 是**赠送池**，不是主额度！v1.1.0 踩过这个坑，v1.1.1 已纠正 |
 
@@ -79,8 +79,8 @@ GH_TOKEN=$(printf "protocol=https\nhost=github.com\n\n" | git credential fill | 
 
 ## 发版状态
 
-- 本地：`v1.3.5`（短期令牌续期与缓存降级已验证）
-- GitHub Release：`v1.3.5`
+- 本地：`v1.3.6`（熄屏、睡眠时暂停请求与续期，19 项回归测试通过）
+- GitHub Release：`v1.3.6`
 
 ---
 
@@ -127,6 +127,6 @@ GH_TOKEN=$(printf "protocol=https\nhost=github.com\n\n" | git credential fill | 
 
 ## 版本
 
-当前：`v1.3.5`
+当前：`v1.3.6`
 
 查看详细变更 → `CHANGELOG.md`
